@@ -11,11 +11,11 @@ import pg from 'pg';
 import 'dotenv/config';
 import swaggerUi from 'swagger-ui-express';
 import swaggerJsdoc from 'swagger-jsdoc';
+import axios from 'axios';
 import EmbeddingService from './services/embeddingService';
 import { downloadCover } from './lib/imageDownloader';
 import { findFirstEditionYear } from './lib/firstEdition';
-import { duplicateKey, InvalidBookError, isIngestToken, parseNewBook, type NewBookInput } from './lib/bookIngest';
-import { describeGoogleError, getVolume, searchVolume, type GoogleVolume } from './lib/googleBooks';
+import { duplicateKey, InvalidBookError, isIngestToken, openLibraryCoverUrl, parseNewBook, type NewBookInput } from './lib/bookIngest';
 
 const app = express();
 const port = process.env.PORT || 3000;
@@ -403,7 +403,7 @@ app.get('/app/books/:id/similar', async (req, res) => {
  * /api/books:
  *   post:
  *     summary: Create a new book
- *     description: Creates a new book and automatically generates a Gemma embedding for it. Also accepts the create-only ingest token, which requires an author, may not set coverUrl or description, and is refused duplicates.
+ *     description: Creates a new book and automatically generates a Gemma embedding for it. Also accepts the create-only ingest token, which requires an author, may not set coverUrl, and is refused duplicates.
  *     security:
  *       - bearerAuth: []
  *     requestBody:
@@ -430,9 +430,13 @@ app.get('/app/books/:id/similar', async (req, res) => {
  *               format:
  *                 type: string
  *                 enum: [Ebook, Cartaceo]
- *               googleBooksId:
+ *               publishedDate:
  *                 type: string
- *                 description: Google Books volume ID of the exact edition. Cover, description and publication date are taken from it.
+ *                 example: '2011-01-10'
+ *                 description: Date of this edition, as YYYY, YYYY-MM or YYYY-MM-DD.
+ *               isbn:
+ *                 type: string
+ *                 description: Not stored. With the ingest token, used to look for the cover on Open Library.
  *     responses:
  *       201:
  *         description: Created. The returned object is the initial record; cover, description and firstPublishedYear are saved right after, so fetch the book again to see them.
@@ -441,15 +445,13 @@ app.get('/app/books/:id/similar', async (req, res) => {
  *             schema:
  *               $ref: '#/components/schemas/Book'
  *       400:
- *         description: Invalid or missing field, or unknown googleBooksId
+ *         description: Invalid or missing field
  *       401:
  *          description: Unauthorized
  *       409:
  *         description: Ingest token only. Same title, author and format already in the catalog; existingId is its ID.
  *       429:
  *         description: Hourly limit for the ingest token reached
- *       502:
- *         description: googleBooksId was given but Google Books could not be reached; nothing was saved
  */
 // Authenticated route to add books
 app.post('/api/books', authenticateBookCreation, ingestLimiter, async (req: any, res) => {
@@ -460,21 +462,7 @@ app.post('/api/books', authenticateBookCreation, ingestLimiter, async (req: any,
         if (err instanceof InvalidBookError) return res.status(400).json({ error: err.message });
         throw err;
     }
-    const { title, author, description, coverUrl, googleBooksId } = input;
-
-    // An explicitly chosen edition is resolved before saving, so a wrong ID
-    // or a Google outage doesn't leave a half-filled record behind.
-    let volume: GoogleVolume | null = null;
-    if (googleBooksId) {
-        try {
-            volume = await getVolume(googleBooksId);
-        } catch (gbError) {
-            const reason = describeGoogleError(gbError);
-            console.error(`Error fetching Google Books volume ${googleBooksId}: ${reason}`);
-            return res.status(502).json({ error: `Google Books is not available (${reason}); nothing was saved` });
-        }
-        if (!volume) return res.status(400).json({ error: 'googleBooksId not found on Google Books' });
-    }
+    const { title, author, description, coverUrl } = input;
 
     try {
         if (req.isIngest) {
@@ -494,9 +482,9 @@ app.post('/api/books', authenticateBookCreation, ingestLimiter, async (req: any,
                 author,
                 description: description ?? null,
                 coverUrl: coverUrl ?? null,
-                publishingHouse: input.publishingHouse || volume?.volumeInfo.publisher || null,
-                language: input.language || volume?.volumeInfo.language || null,
-                publishedDate: volume?.volumeInfo.publishedDate ?? null,
+                publishingHouse: input.publishingHouse || null,
+                language: input.language || null,
+                publishedDate: input.publishedDate || null,
                 format: input.format
             }
         });
@@ -504,12 +492,32 @@ app.post('/api/books', authenticateBookCreation, ingestLimiter, async (req: any,
         let finalCoverUrl = coverUrl;
         let finalDescription = description;
 
-        // 1. Google Books Enrichment
-        try {
-            volume ??= await searchVolume(title, author);
+        // 1. Cover and missing metadata
+        if (req.isIngest) {
+            // Metadata comes from the client. The cover is looked up by ISBN,
+            // so it belongs to this edition; without a match there is none.
+            if (input.isbn) {
+                try {
+                    finalCoverUrl = await downloadCover(openLibraryCoverUrl(input.isbn), newBook.id);
+                } catch {
+                    console.warn(`No Open Library cover for: ${title}`);
+                }
+            }
+        } else try {
+            const queryTitle = (title.split('(')[0] ?? title).trim();
+            const googleBooksRes = await axios.get(`https://www.googleapis.com/books/v1/volumes`, {
+                params: {
+                    q: `intitle:${queryTitle}+inauthor:${author}`,
+                    maxResults: 1
+                }
+            });
 
-            if (volume) {
-                const remoteCoverUrl = `https://books.google.com/books/publisher/content/images/frontcover/${volume.id}?fife=w400-h600&source=gbs_api`;
+            const item = googleBooksRes.data.items?.[0];
+            const data = item?.volumeInfo;
+            const volumeId = item?.id;
+
+            if (data && volumeId) {
+                const remoteCoverUrl = `https://books.google.com/books/publisher/content/images/frontcover/${volumeId}?fife=w400-h600&source=gbs_api`;
                 // Cache cover locally
                 try {
                     finalCoverUrl = await downloadCover(remoteCoverUrl, newBook.id);
@@ -517,12 +525,12 @@ app.post('/api/books', authenticateBookCreation, ingestLimiter, async (req: any,
                     console.error(`Error downloading cover for: ${title}`, dlError);
                 }
 
-                if (!description && volume.volumeInfo.description) {
-                    finalDescription = volume.volumeInfo.description;
+                if (!description && data.description) {
+                    finalDescription = data.description;
                 }
             }
         } catch (gbError) {
-            console.error(`Error fetching Google Books metadata for: ${title}: ${describeGoogleError(gbError)}`);
+            console.error(`Error fetching Google Books metadata for: ${title}`, gbError);
         }
 
         // 2. Generate Embedding & Update DB

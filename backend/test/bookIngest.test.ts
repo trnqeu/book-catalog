@@ -1,9 +1,7 @@
-import test, { mock } from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'crypto';
-import axios, { AxiosError } from 'axios';
-import { duplicateKey, InvalidBookError, isIngestToken, parseNewBook } from '../src/lib/bookIngest';
-import { describeGoogleError, getVolume } from '../src/lib/googleBooks';
+import { duplicateKey, InvalidBookError, isIngestToken, normalizeIsbn, parseNewBook } from '../src/lib/bookIngest';
 
 const hash = crypto.createHash('sha256').update('secret').digest('hex');
 const book = { title: ' Dune ', author: 'Frank Herbert' };
@@ -33,10 +31,9 @@ test('invalid input is rejected', () => {
         [undefined, false], [[], false], [{}, false], [{ title: '  ' }, false],
         [{ title: { a: 1 } }, false], [{ title: 'x'.repeat(501) }, false],
         [{ ...book, format: 'PDF' }, false], [{ ...book, format: ['Ebook'] }, false],
-        [{ ...book, googleBooksId: '../../secrets' }, false],
+        [{ ...book, isbn: '../../secrets' }, true], [{ ...book, publishedDate: 'last year' }, true],
         [{ title: 'Dune' }, true],
         [{ ...book, coverUrl: 'https://example.com/a.jpg' }, true],
-        [{ ...book, description: 'text' }, true],
     ];
     for (const [body, ingest] of bad) {
         assert.throws(() => parseNewBook(body, ingest), InvalidBookError, JSON.stringify(body));
@@ -51,16 +48,8 @@ test('duplicates: same work and format, whatever the spelling', () => {
     assert.notEqual(key('Преступление'), key('Идиот'));
 });
 
-test('getVolume: plain-text description, null on 404, key never in error text', async () => {
-    const get = mock.method(axios, 'get', async () => ({
-        data: { id: 'abcdefghijkl', volumeInfo: { description: '<p>Uno &amp; <b>due</b></p>' } },
-    }));
-    assert.equal((await getVolume('abcdefghijkl'))?.volumeInfo.description, 'Uno & due');
-    const fail = (status: number) => new AxiosError('x?key=SECRET', 'E', undefined, undefined, { status } as any);
-    get.mock.mockImplementation(async () => { throw fail(404); });
-    assert.equal(await getVolume('abcdefghijkl'), null);
-    get.mock.mockImplementation(async () => { throw fail(429); });
-    await assert.rejects(getVolume('abcdefghijkl'));
-    assert.equal(describeGoogleError(fail(429)), 'HTTP 429');
-    get.mock.restore();
+test('ISBN: checksum catches invented or misread codes', () => {
+    assert.equal(normalizeIsbn('978-88-04-66823-7'), '9788804668237');
+    assert.equal(normalizeIsbn('0-8044-2957-x'), '080442957X');
+    for (const bad of ['9788804668238', '0804429570', 'X804429570', '123', '']) assert.equal(normalizeIsbn(bad), null);
 });

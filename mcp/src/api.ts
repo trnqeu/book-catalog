@@ -1,7 +1,6 @@
 import { readSecret, resolveApiUrl } from "./config.js";
 
 const API_URL = resolveApiUrl(process.env.EBLIOTEQUE_API_URL);
-const GOOGLE_URL = "https://www.googleapis.com/books/v1/volumes";
 
 export interface CatalogBook {
   id: number;
@@ -20,14 +19,9 @@ export interface NewBook {
   format: "Ebook" | "Cartaceo";
   publishingHouse?: string;
   language?: string;
-  googleBooksId?: string;
-}
-
-export interface EditionQuery {
+  publishedDate?: string;
+  description?: string;
   isbn?: string;
-  title?: string;
-  author?: string;
-  publisher?: string;
 }
 
 /** fetch that never follows redirects, so credentials can't travel elsewhere. */
@@ -47,43 +41,6 @@ export async function searchCatalog(query: string) {
   if (!res.ok) throw new Error(`Catalog search failed: HTTP ${res.status}`);
   const body = (await res.json()) as { data: CatalogBook[]; pagination: { total: number } };
   return { total: body.pagination.total, books: body.data.map(summarize) };
-}
-
-export function buildGoogleQuery({ isbn, title, author, publisher }: EditionQuery): string {
-  if (isbn) return `isbn:${isbn.replace(/[^0-9Xx]/g, "")}`;
-  if (!title) throw new Error("Give an ISBN or a title");
-  const quoted = (value: string) => `"${value.replace(/"/g, " ").trim()}"`;
-  return [
-    `intitle:${quoted(title)}`,
-    author && `inauthor:${quoted(author)}`,
-    publisher && `inpublisher:${quoted(publisher)}`,
-  ].filter(Boolean).join(" ");
-}
-
-export async function lookupEdition(query: EditionQuery) {
-  const key = readSecret("google-books-key");
-  if (!key) {
-    throw new Error(
-      "No Google Books key configured (~/.config/eblioteque-mcp/google-books-key). " +
-      "The book can still be added without googleBooksId.",
-    );
-  }
-  const params = new URLSearchParams({ q: buildGoogleQuery(query), maxResults: "5", printType: "books" });
-  const res = await request(`${GOOGLE_URL}?${params}`, 15_000, { headers: { "X-Goog-Api-Key": key } });
-  if (!res.ok) throw new Error(`Google Books search failed: HTTP ${res.status}`);
-  const body = (await res.json()) as { items?: any[] };
-  return (body.items ?? []).map(({ id, volumeInfo: v = {}, saleInfo }) => ({
-    googleBooksId: id,
-    title: v.title,
-    subtitle: v.subtitle,
-    authors: v.authors,
-    publisher: v.publisher,
-    publishedDate: v.publishedDate,
-    language: v.language,
-    isbn: v.industryIdentifiers?.map((i: { identifier: string }) => i.identifier),
-    isEbook: saleInfo?.isEbook,
-    hasCover: Boolean(v.imageLinks),
-  }));
 }
 
 export async function addBook(book: NewBook) {

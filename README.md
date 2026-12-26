@@ -60,8 +60,6 @@ ADMIN_PASSWORD="your_admin_access_password"
 # Optional: SHA-256 of the create-only token used by the MCP server (see
 # mcp/README.md). Unset, that token is disabled.
 BOOK_INGEST_TOKEN_HASH=""
-# Needed for covers and descriptions: Google Books rejects keyless requests.
-GOOGLE_BOOKS_API_KEY=""
 PORT=3000
 # Comma-separated list of origins allowed to call the API (e.g. your
 # frontend's URL). Left unset, the server allows any origin and logs a

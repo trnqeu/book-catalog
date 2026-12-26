@@ -4,7 +4,7 @@ import crypto from 'crypto';
 // tested on their own. Two kinds of client reach that route:
 // - the admin panel (JWT), which may set every field;
 // - the ingest token (used by the MCP server in /mcp), which can only add
-//   books and may not supply free-form descriptions or cover URLs.
+//   books and may not supply cover URLs.
 
 export const BOOK_FORMATS = ['Ebook', 'Cartaceo'] as const;
 
@@ -27,7 +27,8 @@ export interface NewBookInput {
     language?: string;
     description?: string;
     coverUrl?: string;
-    googleBooksId?: string;
+    publishedDate?: string;
+    isbn?: string;
 }
 
 export class InvalidBookError extends Error {}
@@ -70,10 +71,8 @@ export function parseNewBook(body: unknown, isIngest: boolean): NewBookInput {
     }
 
     if (isIngest) {
-        for (const field of ['coverUrl', 'description']) {
-            if (raw[field] !== undefined) {
-                throw new InvalidBookError(`${field} cannot be set with the ingest token`);
-            }
+        if (raw.coverUrl !== undefined) {
+            throw new InvalidBookError('coverUrl cannot be set with the ingest token');
         }
     }
 
@@ -83,13 +82,36 @@ export function parseNewBook(body: unknown, isIngest: boolean): NewBookInput {
         if (value !== undefined) book[field] = value;
     }
 
-    if (raw.googleBooksId !== undefined) {
-        if (typeof raw.googleBooksId !== 'string' || !/^[A-Za-z0-9_-]{12}$/.test(raw.googleBooksId)) {
-            throw new InvalidBookError('googleBooksId is not a valid Google Books volume ID');
+    if (raw.publishedDate !== undefined) {
+        if (typeof raw.publishedDate !== 'string' || !/^\d{4}(-\d{2}(-\d{2})?)?$/.test(raw.publishedDate)) {
+            throw new InvalidBookError('publishedDate must be YYYY, YYYY-MM or YYYY-MM-DD');
         }
-        book.googleBooksId = raw.googleBooksId;
+        book.publishedDate = raw.publishedDate;
+    }
+    if (raw.isbn !== undefined) {
+        const isbn = typeof raw.isbn === 'string' ? normalizeIsbn(raw.isbn) : null;
+        if (!isbn) throw new InvalidBookError('isbn is not valid (wrong length or checksum)');
+        book.isbn = isbn;
     }
     return book;
+}
+
+/** Digits of a valid ISBN-10/13, or null when the checksum is wrong. */
+export function normalizeIsbn(value: string): string | null {
+    const isbn = value.replace(/[\s-]/g, '').toUpperCase();
+    const digits = [...isbn].map(c => (c === 'X' ? 10 : Number(c)));
+    if (/^\d{13}$/.test(isbn)) {
+        return digits.reduce((sum, d, i) => sum + d * (i % 2 ? 3 : 1), 0) % 10 === 0 ? isbn : null;
+    }
+    if (/^\d{9}[\dX]$/.test(isbn)) {
+        return digits.reduce((sum, d, i) => sum + d * (10 - i), 0) % 11 === 0 ? isbn : null;
+    }
+    return null;
+}
+
+/** Answers 404, instead of a blank image, when there is no cover. */
+export function openLibraryCoverUrl(isbn: string): string {
+    return `https://covers.openlibrary.org/b/isbn/${isbn}-L.jpg?default=false`;
 }
 
 function normalize(value: string): string {

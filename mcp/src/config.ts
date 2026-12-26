@@ -18,7 +18,7 @@ const configDir =
   process.env.EBLIOTEQUE_CONFIG_DIR || path.join(os.homedir(), ".config", "eblioteque-mcp");
 
 /** Reads a secret, or undefined if absent. Refuses files others can read. */
-export function readSecret(name: "token" | "google-books-key"): string | undefined {
+export function readSecret(name: "token"): string | undefined {
   const file = path.join(configDir, name);
   const stat = fs.statSync(file, { throwIfNoEntry: false });
   if (!stat) return undefined;
