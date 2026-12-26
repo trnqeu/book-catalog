@@ -11,10 +11,11 @@ import pg from 'pg';
 import 'dotenv/config';
 import swaggerUi from 'swagger-ui-express';
 import swaggerJsdoc from 'swagger-jsdoc';
-import axios from 'axios';
 import EmbeddingService from './services/embeddingService';
 import { downloadCover } from './lib/imageDownloader';
 import { findFirstEditionYear } from './lib/firstEdition';
+import { duplicateKey, InvalidBookError, isIngestToken, parseNewBook, type NewBookInput } from './lib/bookIngest';
+import { describeGoogleError, getVolume, searchVolume, type GoogleVolume } from './lib/googleBooks';
 
 const app = express();
 const port = process.env.PORT || 3000;
@@ -160,6 +161,30 @@ const authenticateToken = (req: any, res: any, next: any) => {
         next();
     });
 };
+
+// POST /api/books only: also accepts the create-only ingest token used by the
+// MCP server. Every other protected route keeps requiring an admin JWT.
+const authenticateBookCreation = (req: any, res: any, next: any) => {
+    const token = req.headers['authorization']?.split(' ')[1];
+    if (token && isIngestToken(token, process.env.BOOK_INGEST_TOKEN_HASH)) {
+        req.isIngest = true;
+        return next();
+    }
+    return authenticateToken(req, res, next);
+};
+
+// One shared budget for the ingest token, whatever IP it is used from: it
+// caps the damage if the token leaks.
+const ingestLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: (req: any) => !req.isIngest,
+    skipFailedRequests: true,
+    keyGenerator: () => 'ingest',
+    message: { error: 'Hourly limit of new books reached, please try again later' },
+});
 
 const parseLimit = (value: unknown, fallback = 6, max = 20) => {
     const parsed = parseInt(String(value || ''), 10);
@@ -378,7 +403,7 @@ app.get('/app/books/:id/similar', async (req, res) => {
  * /api/books:
  *   post:
  *     summary: Create a new book
- *     description: Creates a new book and automatically generates a Gemma embedding for it.
+ *     description: Creates a new book and automatically generates a Gemma embedding for it. Also accepts the create-only ingest token, which requires an author, may not set coverUrl or description, and is refused duplicates.
  *     security:
  *       - bearerAuth: []
  *     requestBody:
@@ -404,6 +429,10 @@ app.get('/app/books/:id/similar', async (req, res) => {
  *                 type: string
  *               format:
  *                 type: string
+ *                 enum: [Ebook, Cartaceo]
+ *               googleBooksId:
+ *                 type: string
+ *                 description: Google Books volume ID of the exact edition. Cover, description and publication date are taken from it.
  *     responses:
  *       201:
  *         description: Created. The returned object is the initial record; cover, description and firstPublishedYear are saved right after, so fetch the book again to see them.
@@ -412,27 +441,63 @@ app.get('/app/books/:id/similar', async (req, res) => {
  *             schema:
  *               $ref: '#/components/schemas/Book'
  *       400:
- *         description: Missing title
+ *         description: Invalid or missing field, or unknown googleBooksId
  *       401:
  *          description: Unauthorized
+ *       409:
+ *         description: Ingest token only. Same title, author and format already in the catalog; existingId is its ID.
+ *       429:
+ *         description: Hourly limit for the ingest token reached
+ *       502:
+ *         description: googleBooksId was given but Google Books could not be reached; nothing was saved
  */
 // Authenticated route to add books
-app.post('/api/books', authenticateToken, async (req, res) => {
+app.post('/api/books', authenticateBookCreation, ingestLimiter, async (req: any, res) => {
+    let input: NewBookInput;
     try {
-        const { title, author, description, coverUrl, publishingHouse, language, format } = req.body;
+        input = parseNewBook(req.body, Boolean(req.isIngest));
+    } catch (err) {
+        if (err instanceof InvalidBookError) return res.status(400).json({ error: err.message });
+        throw err;
+    }
+    const { title, author, description, coverUrl, googleBooksId } = input;
 
-        // Minimal validation for title
-        if (!title) return res.status(400).json({ error: "Title is mandatory" });
+    // An explicitly chosen edition is resolved before saving, so a wrong ID
+    // or a Google outage doesn't leave a half-filled record behind.
+    let volume: GoogleVolume | null = null;
+    if (googleBooksId) {
+        try {
+            volume = await getVolume(googleBooksId);
+        } catch (gbError) {
+            const reason = describeGoogleError(gbError);
+            console.error(`Error fetching Google Books volume ${googleBooksId}: ${reason}`);
+            return res.status(502).json({ error: `Google Books is not available (${reason}); nothing was saved` });
+        }
+        if (!volume) return res.status(400).json({ error: 'googleBooksId not found on Google Books' });
+    }
+
+    try {
+        if (req.isIngest) {
+            const key = duplicateKey(input);
+            const books = await prisma.book.findMany({
+                select: { id: true, title: true, author: true, format: true }
+            });
+            const existing = books.find(book => duplicateKey(book) === key);
+            if (existing) {
+                return res.status(409).json({ error: 'Book already in the catalog', existingId: existing.id });
+            }
+        }
 
         const newBook = await prisma.book.create({
             data: {
                 title,
-                author: author,
-                description,
-                coverUrl,
-                publishingHouse,
-                language,
-                format: format || "Ebook"
+                author,
+                description: description ?? null,
+                coverUrl: coverUrl ?? null,
+                publishingHouse: input.publishingHouse || volume?.volumeInfo.publisher || null,
+                language: input.language || volume?.volumeInfo.language || null,
+                publishedDate: volume?.volumeInfo.publishedDate ?? null,
+                format: input.format
             }
         });
         console.log(`✅ Book saved: ${title}`)
@@ -441,20 +506,10 @@ app.post('/api/books', authenticateToken, async (req, res) => {
 
         // 1. Google Books Enrichment
         try {
-            const queryTitle = title.split('(')[0].trim();
-            const googleBooksRes = await axios.get(`https://www.googleapis.com/books/v1/volumes`, {
-                params: {
-                    q: `intitle:${queryTitle}+inauthor:${author}`,
-                    maxResults: 1
-                }
-            });
+            volume ??= await searchVolume(title, author);
 
-            const item = googleBooksRes.data.items?.[0];
-            const data = item?.volumeInfo;
-            const volumeId = item?.id;
-
-            if (data && volumeId) {
-                const remoteCoverUrl = `https://books.google.com/books/publisher/content/images/frontcover/${volumeId}?fife=w400-h600&source=gbs_api`;
+            if (volume) {
+                const remoteCoverUrl = `https://books.google.com/books/publisher/content/images/frontcover/${volume.id}?fife=w400-h600&source=gbs_api`;
                 // Cache cover locally
                 try {
                     finalCoverUrl = await downloadCover(remoteCoverUrl, newBook.id);
@@ -462,12 +517,12 @@ app.post('/api/books', authenticateToken, async (req, res) => {
                     console.error(`Error downloading cover for: ${title}`, dlError);
                 }
 
-                if (!description && data.description) {
-                    finalDescription = data.description;
+                if (!description && volume.volumeInfo.description) {
+                    finalDescription = volume.volumeInfo.description;
                 }
             }
         } catch (gbError) {
-            console.error(`Error fetching Google Books metadata for: ${title}`, gbError);
+            console.error(`Error fetching Google Books metadata for: ${title}: ${describeGoogleError(gbError)}`);
         }
 
         // 2. Generate Embedding & Update DB
@@ -493,8 +548,8 @@ app.post('/api/books', authenticateToken, async (req, res) => {
                     await prisma.book.update({
                         where: { id: newBook.id },
                         data: {
-                            coverUrl: finalCoverUrl,
-                            description: finalDescription
+                            coverUrl: finalCoverUrl ?? null,
+                            description: finalDescription ?? null
                         }
                     });
                 } catch (dbError) {
@@ -507,7 +562,7 @@ app.post('/api/books', authenticateToken, async (req, res) => {
         // failure leaves firstPublishedSource NULL so the enrichment script
         // retries it later.
         try {
-            const firstEdition = author ? await findFirstEditionYear({ title, author, language }) : null;
+            const firstEdition = author ? await findFirstEditionYear({ title, author, language: newBook.language }) : null;
             await prisma.book.update({
                 where: { id: newBook.id },
                 data: {
